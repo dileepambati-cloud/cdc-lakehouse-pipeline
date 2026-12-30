@@ -18,15 +18,15 @@ jobs:
       - run: ruff format --check .
 
   stack-smoke:
-    # bring the whole stack up the way a developer would, then make sure the source
-    # is ready for CDC and the generator actually produces changes
+    # bring the whole stack up the way a developer would, register the connector, and
+    # check that real changes in Postgres arrive in Kafka - in order, with before/after
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -r generator/requirements.txt
+      - run: pip install -r generator/requirements.txt -r scripts/requirements.txt
 
       - name: Compose file is valid
         run: docker compose config -q
@@ -45,11 +45,24 @@ jobs:
       - name: Kafka Connect has the Debezium Postgres plugin
         run: curl -sf http://localhost:8083/connector-plugins | grep -q 'io.debezium.connector.postgresql.PostgresConnector'
 
-      - name: Generator makes changes
+      - name: Register the Debezium connector
+        run: bash connect/register.sh
+
+      - name: Snapshot and live changes arrive in Kafka
+        run: python scripts/verify_cdc.py
+
+      - name: Connector keeps up with the generator
         run: |
           python generator/change_generator.py --duration 15 --rate 10 --seed 7
+          sleep 5
+          curl -sf http://localhost:8083/connectors/claims-source/status | grep -q '"state":"RUNNING"'
           docker compose exec -T postgres psql -U claims -d claims -tAc \
-            "SELECT status, count(*) FROM claims_app.claims GROUP BY 1 ORDER BY 1"
+            "SELECT slot_name, active, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)) AS lag
+             FROM pg_replication_slots"
+          for t in members providers claims; do
+            docker compose exec -T kafka /opt/kafka/bin/kafka-get-offsets.sh \
+              --bootstrap-server localhost:9092 --topic cdc.claims_app.$t
+          done
 
       - name: Logs on failure
         if: failure()
