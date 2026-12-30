@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Spark / Delta local output
+lakehouse/
+checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+
+# local config
+.env
