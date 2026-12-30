@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install ruff
+      - run: ruff check .
+      - run: ruff format --check .
+
+  stack-smoke:
+    # bring the whole stack up the way a developer would, then make sure the source
+    # is ready for CDC and the generator actually produces changes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r generator/requirements.txt
+
+      - name: Compose file is valid
+        run: docker compose config -q
+
+      - name: Start postgres, kafka, connect
+        run: docker compose up -d --wait --wait-timeout 300
+
+      - name: Source is set up for logical replication
+        run: |
+          q() { docker compose exec -T postgres psql -U claims -d claims -tAc "$1"; }
+          test "$(q 'SHOW wal_level')" = "logical"
+          test "$(q "SELECT count(*) FROM pg_publication_tables WHERE pubname = 'cdc_publication'")" = "3"
+          test "$(q "SELECT rolreplication FROM pg_roles WHERE rolname = 'debezium'")" = "t"
+          echo "seed rows: members=$(q 'SELECT count(*) FROM claims_app.members') claims=$(q 'SELECT count(*) FROM claims_app.claims')"
+
+      - name: Kafka Connect has the Debezium Postgres plugin
+        run: curl -sf http://localhost:8083/connector-plugins | grep -q 'io.debezium.connector.postgresql.PostgresConnector'
+
+      - name: Generator makes changes
+        run: |
+          python generator/change_generator.py --duration 15 --rate 10 --seed 7
+          docker compose exec -T postgres psql -U claims -d claims -tAc \
+            "SELECT status, count(*) FROM claims_app.claims GROUP BY 1 ORDER BY 1"
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
